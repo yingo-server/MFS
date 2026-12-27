@@ -1,0 +1,88 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: pip install pillow numpy
+
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Build assets (4K + 1080p + boot0)
+        run: python3 build.py
+
+      - name: Verify zip is STORED (AOSP requirement)
+        run: |
+          python3 - <<'EOF'
+          import zipfile, sys
+          for z in ["dist/bootanimation-4k.zip", "dist/bootanimation-1080p.zip"]:
+              with zipfile.ZipFile(z) as zf:
+                  bad = [i.filename for i in zf.infolist() if i.compress_type != zipfile.ZIP_STORED]
+                  assert not bad, f"{z}: compressed entries {bad}"
+                  print(z, "OK", len(zf.infolist()), "entries, all STORED")
+          import os
+          s = os.path.getsize("dist/boot0.bmp")
+          assert s < 4 * 1024 * 1024, f"boot0.bmp {s} > 4MB"
+          print("boot0.bmp", s, "bytes OK")
+          EOF
+
+      - name: Verify desc/trim semantics
+        run: |
+          python3 - <<'EOF'
+          import zipfile
+          with zipfile.ZipFile("dist/bootanimation-4k.zip") as zf:
+              desc = zf.read("desc.txt").decode()
+              print(desc)
+              w, h, fps = map(int, desc.splitlines()[0].split())
+              assert (w, h) == (3840, 2160) and fps == 25
+              # every part has trim.txt with one line per frame
+              for part in ("part0", "part1", "part2"):
+                  frames = [n for n in zf.namelist() if n.startswith(part + "/") and n.endswith(".png")]
+                  trim = zf.read(f"{part}/trim.txt").decode().splitlines()
+                  assert len(frames) == len(trim), (part, len(frames), len(trim))
+                  tiles = {tuple(map(int, l.replace("x", " ").replace("+", " ").split())) for l in trim}
+                  assert len(tiles) == 1, (part, tiles)
+                  tw, th, tx, ty = tiles.pop()
+                  assert tx >= 0 and ty >= 0 and tx + tw <= w and ty + th <= h
+                  print(f"{part}: {len(frames)} frames, tile {tw}x{th}+{tx}+{ty}")
+          print("OK")
+          EOF
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mfs-dist
+          path: |
+            dist/
+            out/
+
+      - name: Create release (from tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/bootanimation-4k.zip
+            dist/bootanimation-1080p.zip
+            dist/boot0.bmp
+            dist/boot0-24bit-1080p.bmp
+            dist/boot0-24bit-720p.bmp
+            out/perf.json
+          body_path: .github/RELEASE_NOTES.md
